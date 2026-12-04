@@ -509,6 +509,59 @@ formats, or the template schema.
 
   No version bump -- this is documentation and tests only.
 
+## [3.20.0] — 2026-12-04
+
+### Added
+
+- **A `--detect-json` report says which invocation wrote it.** The report
+  carried `rcekit_version`, `target`, `methods`, `verdict`, `counts` and
+  `probes` -- six fields, none of them about *this* run. A run that refuses to
+  start exits non-zero **before** the writer is reached, so the report the
+  previous run left stays on disk byte for byte, and a caller reusing one
+  output path across runs read a stale file with nothing in it to say so.
+
+  Measured: a clean run wrote a report; a second invocation to the same path
+  with an unknown `--methods` name exited 1 and left the earlier report
+  byte-identical (same md5). Nothing in the file, and nothing in the schema,
+  distinguished it from a fresh one.
+
+  So two fields. `run_id` is minted once per invocation and **printed on the
+  `[detect]` line that names the path**, which is what makes it usable: the
+  comparison a caller makes is an equality rather than a time window. That is
+  the half a timestamp cannot do alone -- a report written to a mounted volume
+  by a container whose clock drifted, or read by a job in another timezone,
+  defeats a window and not an equality. `generated_at` is a tz-aware UTC
+  ISO-8601 stamp, and it stays because it is the only field that dates the
+  evidence for a human reading the file months later.
+
+  **Nothing is written on an early failure, and that is the contract rather
+  than a gap.** Both alternatives are worse: a placeholder report would
+  overwrite the evidence the previous run left, and refusing to run when the
+  path exists would break every caller that reuses one. The exit status already
+  answers whether the run started; `run_id` answers whether this file came from
+  it. The two together are complete, and `README.md`'s CI guidance now says so
+  in those terms.
+
+  Additive: no field, verdict name or exit code changed, and the bench harness
+  reads `verdict`, `counts` and `probes` exactly as before.
+
+### Fixed
+
+- **An interrupted `--detect-json` write destroyed the previous report as well
+  as the new one.** `open(path, "w")` truncates before a byte is written, so a
+  crash, a full disk or a `TypeError` out of `json.dump` left a half-written
+  document where a readable one had been -- and a truncated report is worse
+  than a stale one, because a stale report is answered by comparing the run id
+  while a truncated one fails to parse at all.
+
+  The document is now staged beside the target and moved into place with
+  `os.replace`. Beside it rather than in a temp directory because `os.replace`
+  is atomic within one filesystem and not across two, and a report collected
+  off a mounted volume -- which is how the bench harness reads one -- is on
+  another. The staging name carries the run id, so two runs writing the same
+  path cannot stage over each other, and the debris is removed on any failure
+  while the previous report is left untouched.
+
 ## [3.19.0] — 2026-11-19
 
 ### Added
@@ -4730,6 +4783,7 @@ this file and have not been restated here.
 
 
 [Unreleased]: https://github.com/kabiri-labs/rcekit/compare/v2.36.0...HEAD
+[3.20.0]: https://github.com/kabiri-labs/rcekit/compare/v3.19.0...v3.20.0
 [3.19.0]: https://github.com/kabiri-labs/rcekit/compare/v3.18.2...v3.19.0
 [3.18.2]: https://github.com/kabiri-labs/rcekit/compare/v3.18.1...v3.18.2
 [3.18.1]: https://github.com/kabiri-labs/rcekit/compare/v3.18.0...v3.18.1

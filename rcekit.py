@@ -12,6 +12,7 @@ import struct
 import sys
 import time
 import urllib.parse
+import uuid
 import zlib
 from dataclasses import asdict, dataclass, field as dataclass_field, replace as dataclass_replace
 from datetime import datetime, timezone
@@ -55,7 +56,7 @@ def configure_logging() -> None:
 
 # Bump on every change: PATCH for fixes, MINOR for new capabilities, MAJOR for
 # breaking changes to the CLI, output formats, or template schema.
-__version__ = "3.19.0"
+__version__ = "3.20.0"
 
 SAFETY_ORDER = {"safe": 0, "intrusive": 1, "stateful": 2}
 
@@ -10120,8 +10121,18 @@ VERDICT_MEANING = {
 # End of the verdict vocabulary. From here: reporting and the CLI.
 # =========================================================================
 
+def new_run_id() -> str:
+    """An identifier for one detection run, minted once per invocation.
+
+    Random rather than derived from the target, the clock or the arguments: two
+    runs against the same endpoint with the same flags are exactly the pair a
+    caller needs to tell apart, and every deterministic ingredient is equal
+    across them."""
+    return uuid.uuid4().hex
+
+
 def write_detection_json(path: str, results: List[Dict[str, Any]], target: str,
-                         methods: List[str]) -> None:
+                         methods: List[str], run_id: str) -> None:
     """Write a detection run to ``path`` as JSON.
 
     The machine-readable sibling of the ``[detect]`` text report, for callers
@@ -10129,20 +10140,68 @@ def write_detection_json(path: str, results: List[Dict[str, Any]], target: str,
     is the first. Scraping stdout cannot work: a probe payload may contain a
     literal newline (the newline separator is a real one, so line-oriented
     parsing splits a payload in half), and the detection path exits 0 whether it
-    confirmed or came back clean."""
+    confirmed or came back clean.
+
+    ``run_id`` and ``generated_at`` say which invocation wrote this file. Both
+    are here because the absence of both was measurable: a run that refuses to
+    start — an unknown ``--methods`` name, an unreadable request file — exits
+    non-zero *before* this writer is reached, and the report the previous run
+    left stays on disk byte for byte. A caller reusing one output path read a
+    stale file with nothing in it to say so. The exit status already answers
+    whether the run started; these answer whether this file came from it.
+
+    The run id is printed on the ``[detect]`` line that names the path, so the
+    comparison a caller makes is an **equality** rather than a time window.
+    That is the half ``generated_at`` cannot do on its own: a report written to
+    a mounted volume by a container whose clock drifted, or read by a job in
+    another timezone, defeats a window and not an equality. ``generated_at``
+    stays because it is what a human reading the file months later needs, and
+    it is the only field that dates the evidence.
+
+    **Nothing is written on an early failure, and that is the contract rather
+    than a gap.** The two alternatives are both worse: a placeholder report
+    written there would overwrite the evidence the previous run left, and
+    refusing to run when the path already exists would break every caller that
+    reuses one. So the previous report survives, and the run id is what makes
+    it recognisable as the previous one.
+
+    The file is **replaced atomically**, which answers the other half of "safe
+    to consume". A truncated document is worse than a stale one: a stale report
+    is answered by comparing the run id, while a truncated one fails to parse
+    — and the plain ``open(path, "w")`` this used to do truncated the previous
+    report before writing a byte of the new one, so an interrupted write
+    destroyed both."""
     counts: Dict[str, int] = {}
     for result in results:
         counts[result["verdict"]] = counts.get(result["verdict"], 0) + 1
     payload = {
         "rcekit_version": __version__,
+        "run_id": run_id,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
         "target": target,
         "methods": list(methods),
         "verdict": overall_detection_verdict(results),
         "counts": counts,
         "probes": results,
     }
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
+    # Staged beside the target rather than in a temp directory: `os.replace` is
+    # atomic within one filesystem and not across two, and a report collected
+    # off a mounted volume -- which is how the bench harness reads one -- is on
+    # another. The run id is in the name so two runs writing the same path
+    # cannot stage over each other.
+    staging = f"{path}.{run_id}.part"
+    try:
+        with open(staging, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+        os.replace(staging, path)
+    except BaseException:
+        # Whatever went wrong, the previous report is still the previous report
+        # -- that is what staging the write buys. Only the debris is ours.
+        try:
+            os.unlink(staging)
+        except OSError:
+            pass
+        raise
 
 
 def oob_channel_warnings(args: Any, dns_up: bool) -> List[str]:
@@ -13721,9 +13780,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 # caller always gets a file to read -- including the
                 # nothing-tested case, which is exactly the one a benchmark must
                 # not mistake for a clean negative.
+                run_id = new_run_id()
                 try:
-                    write_detection_json(args.detect_json, results, verify_url, method_names)
-                    print(f"[detect] results written to {args.detect_json}")
+                    write_detection_json(args.detect_json, results, verify_url,
+                                         method_names, run_id)
+                    # The id is printed beside the path because that is what makes
+                    # it usable: a caller compares what this run announced against
+                    # the `run_id` in the file it reads.
+                    print(f"[detect] results written to {args.detect_json} (run {run_id})")
                 except OSError as exc:
                     warn(f"[!] could not write --detect-json {args.detect_json}: {exc}")
                     return 1

@@ -13,6 +13,7 @@ expects `executed` is rejected, and a run that never tested anything is never
 reported as a clean negative.
 """
 
+import datetime
 import json
 import os
 import re
@@ -33,7 +34,7 @@ sys.path.insert(0, str(TESTS_DIR / "bench"))
 
 import rcekit  # noqa: E402
 import runner  # noqa: E402
-from test_generator import local_target, sh_popen  # noqa: E402
+from test_generator import REPO_ROOT, SCRIPT, local_target, sh_popen  # noqa: E402
 
 BENCH_ROOT = Path(__file__).resolve().parent / "bench"
 
@@ -997,7 +998,8 @@ class DetectJsonTestCase(unittest.TestCase):
                    "context": "raw", "payload": "| id", "detail": ""}]
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "out.json")
-            rcekit.write_detection_json(path, probes, "http://t/FUZZ", ["reflected"])
+            rcekit.write_detection_json(path, probes, "http://t/FUZZ", ["reflected"],
+                                        rcekit.new_run_id())
             with open(path, encoding="utf-8") as handle:
                 written = json.load(handle)
         self.assertEqual(written["verdict"], "executed")
@@ -1017,10 +1019,164 @@ class DetectJsonTestCase(unittest.TestCase):
             rcekit.write_detection_json(
                 path, [{"verdict": "executed", "method": "reflected", "environment": "unix",
                         "context": "raw", "payload": payload, "detail": ""}],
-                "http://t", ["reflected"])
+                "http://t", ["reflected"], rcekit.new_run_id())
             with open(path, encoding="utf-8") as handle:
                 written = json.load(handle)
         self.assertEqual(written["probes"][0]["payload"], payload)
+
+
+class ReportIdentityTestCase(unittest.TestCase):
+    """A report has to say which invocation wrote it.
+
+    A run that refuses to start exits non-zero *before* the writer is reached,
+    so the report the previous run left stays on disk byte for byte. Measured
+    against 3.19.0: a clean run wrote a report, a second invocation to the same
+    path with an unknown `--methods` name exited 1, and the earlier report was
+    byte-identical -- with nothing in the file and nothing in the schema to tell
+    it from a fresh one. The exit status already answers whether the run started;
+    these fields answer whether this file came from it.
+    """
+
+    ROW = [{"verdict": "negative", "method": "reflected", "environment": "unix",
+            "context": "raw", "payload": "; id", "detail": ""}]
+
+    def _write(self, path, run_id=None, results=None):
+        rcekit.write_detection_json(
+            path, self.ROW if results is None else results,
+            "http://t/FUZZ", ["reflected"], run_id or rcekit.new_run_id())
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_the_report_carries_the_run_id_it_was_given(self):
+        # Passed in rather than minted inside the writer, because the caller has
+        # to print the same value: an id only the file knows is not a correlation.
+        with tempfile.TemporaryDirectory() as tmp:
+            written = self._write(str(Path(tmp) / "out.json"), run_id="abc123")
+        self.assertEqual(written["run_id"], "abc123")
+
+    def test_two_invocations_get_different_ids(self):
+        self.assertNotEqual(rcekit.new_run_id(), rcekit.new_run_id())
+
+    def test_the_id_is_not_derived_from_the_run(self):
+        """Two runs against the same target with the same flags are exactly the
+        pair a caller needs to tell apart, so nothing deterministic can decide
+        the id."""
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self._write(str(Path(tmp) / "a.json"))
+            second = self._write(str(Path(tmp) / "b.json"))
+        self.assertEqual(first["target"], second["target"])
+        self.assertEqual(first["methods"], second["methods"])
+        self.assertNotEqual(first["run_id"], second["run_id"])
+
+    def test_generated_at_is_a_tz_aware_utc_stamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            written = self._write(str(Path(tmp) / "out.json"))
+        stamp = datetime.datetime.fromisoformat(written["generated_at"])
+        self.assertIsNotNone(stamp.tzinfo,
+                             "a naive stamp cannot be compared across hosts")
+        self.assertEqual(stamp.utcoffset(), datetime.timedelta(0))
+
+    def test_generated_at_dates_this_run(self):
+        before = datetime.datetime.now(datetime.timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            written = self._write(str(Path(tmp) / "out.json"))
+        after = datetime.datetime.now(datetime.timezone.utc)
+        stamp = datetime.datetime.fromisoformat(written["generated_at"])
+        self.assertLessEqual(before, stamp)
+        self.assertLessEqual(stamp, after)
+
+    def test_the_existing_fields_are_untouched(self):
+        """Additive, so a caller reading the old six keeps reading them."""
+        with tempfile.TemporaryDirectory() as tmp:
+            written = self._write(str(Path(tmp) / "out.json"))
+        for key in ("rcekit_version", "target", "methods", "verdict", "counts",
+                    "probes"):
+            self.assertIn(key, written)
+
+    def test_a_failed_write_leaves_the_previous_report_intact(self):
+        """A plain truncating open destroyed the previous report as well as the
+        new one, and a truncated document is worse than a stale one: a stale
+        report is answered by comparing the run id, while a truncated one fails
+        to parse at all."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "out.json")
+            first = self._write(path, run_id="keepme")
+            with open(path, "rb") as handle:
+                before = handle.read()
+            with self.assertRaises(TypeError):
+                rcekit.write_detection_json(
+                    path, [{"verdict": "negative", "detail": object()}],
+                    "http://t/FUZZ", ["reflected"], rcekit.new_run_id())
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), before)
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["run_id"], first["run_id"])
+
+    def test_a_failed_write_leaves_no_staging_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "out.json")
+            with self.assertRaises(TypeError):
+                rcekit.write_detection_json(
+                    path, [{"verdict": "negative", "detail": object()}],
+                    "http://t/FUZZ", ["reflected"], rcekit.new_run_id())
+            self.assertEqual(sorted(os.listdir(tmp)), [],
+                             "a staged write left debris beside the target")
+
+
+class ReportIdentityCLITestCase(unittest.TestCase):
+    """The correlation at the level a caller actually uses it.
+
+    The unit tests above pin the fields. These two are the pair that would have
+    caught the original defect: the id the run announces, and what a path reused
+    after a refusal to run still holds.
+    """
+
+    RUN_RE = re.compile(r"results written to .* \(run ([0-9a-f]+)\)")
+
+    def _run(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--acknowledge-consent", *args],
+            cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=180,
+        )
+
+    def test_the_announced_id_is_the_id_in_the_file(self):
+        """A dead port on purpose: the report is written regardless of outcome,
+        and the correlation is what is under test rather than any verdict."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out.json"
+            result = self._run("--verify-url", "http://127.0.0.1:1/?q=FUZZ",
+                               "--methods", "reflected", "--max-payloads", "1",
+                               "--detect-json", str(path))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            match = self.RUN_RE.search(result.stdout)
+            self.assertIsNotNone(match, result.stdout)
+            with open(path, encoding="utf-8") as handle:
+                written = json.load(handle)
+        self.assertEqual(written["run_id"], match.group(1))
+
+    def test_a_refusal_to_run_leaves_the_previous_report_recognisable(self):
+        """The measured defect. The stale report is still there -- deliberately,
+        because overwriting it would destroy the evidence the previous run left
+        -- and it is now recognisable as the previous one."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out.json"
+            rcekit.write_detection_json(
+                str(path), [{"verdict": "executed", "method": "reflected",
+                             "environment": "unix", "context": "raw",
+                             "payload": "; id", "detail": "computed"}],
+                "http://t/FUZZ", ["reflected"], "theearlierrun")
+            refused = self._run("--verify-url", "http://127.0.0.1:1/?q=FUZZ",
+                                "--methods", "nosuchmethod",
+                                "--detect-json", str(path))
+            self.assertEqual(refused.returncode, 1, refused.stdout)
+            self.assertIsNone(self.RUN_RE.search(refused.stdout),
+                              "a run that never started announced a report")
+            with open(path, encoding="utf-8") as handle:
+                written = json.load(handle)
+        # Preserved, and distinguishable: the caller compares the id it was given
+        # against the id in the file and finds it is not its own.
+        self.assertEqual(written["run_id"], "theearlierrun")
+        self.assertEqual(written["verdict"], "executed")
 
 
 class ComposeFailureDetailTestCase(unittest.TestCase):
