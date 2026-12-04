@@ -2475,6 +2475,224 @@ class ChainAsDetectionCarrierTestCase(unittest.TestCase):
                       "and still names its own ceiling")
 
 
+class ChainPayloadEncodingTestCase(unittest.TestCase):
+    """Where a chain puts the payload, and encoded for what.
+
+    `_run_chain_steps` substituted every marker with a raw
+    `.replace(mark, payload)` and never called `_encode_for_location`, while
+    the single-request path put each injection point through it. Three
+    defects came out of that one omission, and a chain is the delivery a sink
+    behind a login is reached through -- so each was a false answer about a
+    target nothing else could reach.
+
+    The reason none of them was caught: no fixture and no documented example
+    ever put the marker anywhere but a `form`, a `body` or a `multipart`
+    part. `chain_profile` uses `form`; the guide example uses `multipart`.
+    These tests put it everywhere a step can carry it.
+    """
+
+    # Carries a space and a `;` (both reserved in a URL), a double quote
+    # (which ends a JSON string) and a newline (which ends a header).
+    PAYLOAD = '"; echo A B'
+
+    def setUp(self):
+        self.gen = RCEKit()
+        self.seen = []
+
+    def _spy(self, method, path, params, headers, body):
+        self.seen.append({"path": path, "params": dict(params), "body": body,
+                          "probe_header": headers.get("X-Probe")})
+        return (200, "ok")
+
+    def _send(self, step, payload=None):
+        """One chain of one step, and what the target received."""
+        with local_target(self._spy) as base:
+            rcekit.ChainDelivery(
+                self.gen, {"base": base, "confirm_step": "p", "steps": [step]}
+            ).send(self.PAYLOAD if payload is None else payload, 10)
+        return self.seen[-1]
+
+    # -- the marker in a path ------------------------------------------
+
+    def test_a_marker_in_a_query_string_reaches_the_target(self):
+        """The defect. `subst` resolved `{var}` and nothing resolved the
+        marker, so the step sent the literal string `FUZZ`, the sink saw no
+        payload, and every oracle read `negative` about an exploitable
+        target."""
+        got = self._send({"name": "p", "method": "GET", "path": "/s?q=FUZZ"})
+        self.assertEqual(got["params"].get("q"), self.PAYLOAD)
+
+    def test_no_step_ever_sends_the_literal_marker(self):
+        """The shape of the defect rather than one instance of it: a marker
+        that reaches the target unsubstituted is a probe that tested
+        nothing, wherever the step put it."""
+        for step in (
+                {"name": "p", "method": "GET", "path": "/s?q=FUZZ"},
+                {"name": "p", "method": "GET", "path": "/s/FUZZ/x"},
+                {"name": "p", "method": "POST", "path": "/s", "body": "q=FUZZ"},
+                {"name": "p", "method": "POST", "path": "/s", "form": {"q": "FUZZ"}},
+                {"name": "p", "method": "GET", "path": "/s",
+                 "headers": {"X-Probe": "FUZZ"}},
+        ):
+            with self.subTest(step=step):
+                got = self._send(step)
+                self.assertNotIn("FUZZ", str(got), f"literal marker sent: {got}")
+
+    def test_a_query_value_is_percent_encoded(self):
+        """`;` and a space are reserved in a query string, so the raw payload
+        would be read as structure rather than as one value."""
+        with local_target(self._spy) as base:
+            rcekit.ChainDelivery(
+                self.gen, {"base": base, "confirm_step": "p", "steps": [
+                    {"name": "p", "method": "GET", "path": "/s?q=FUZZ"}]}
+            ).send("a b", 10)
+        # The server decodes it back, which is the point: one value arrived.
+        self.assertEqual(self.seen[-1]["params"].get("q"), "a b")
+
+    def test_a_path_segment_keeps_its_separators(self):
+        """`url_path` leaves `/` alone where `query_value` would escape it:
+        a path is a path, and the step wrote the slashes it meant."""
+        got = self._send({"name": "p", "method": "GET", "path": "/s/FUZZ/x"})
+        self.assertTrue(got["path"].startswith("/s/"), got["path"])
+        self.assertTrue(got["path"].endswith("/x"), got["path"])
+        self.assertNotIn(" ", got["path"], "a raw space is not a path")
+
+    def test_each_url_position_is_encoded_for_itself(self):
+        """A step may carry the marker in both positions, and one encoder
+        chosen for the whole URL would corrupt the other one."""
+        got = self._send({"name": "p", "method": "GET", "path": "/s/FUZZ?q=FUZZ"})
+        self.assertEqual(got["params"].get("q"), self.PAYLOAD)
+        self.assertIn("/s/", got["path"])
+        self.assertNotIn("FUZZ", str(got))
+
+    # -- the marker in a JSON body -------------------------------------
+
+    def test_a_json_step_stays_valid_json(self):
+        """Raw, a payload carrying a double quote closed the string it was
+        dropped into: `{"host": "FUZZ"}` became `{"host": ""; echo A B"}`.
+        That is the whole `dq` sink-shape rung, on every JSON chain."""
+        got = self._send({"name": "p", "method": "POST", "path": "/api",
+                          "json": '{"host": "FUZZ"}'})
+        document = json.loads(got["body"])          # raises on the old behaviour
+        self.assertEqual(document["host"], self.PAYLOAD,
+                         "the payload must survive the escaping byte for byte")
+
+    def test_a_json_target_records_no_refusal(self):
+        """The verdict the defect produced, which is worse than losing the
+        rung: the target answered 400 to a body RCEKit had malformed, the
+        quote-free control parsed and got through, and `payload_refused` read
+        the pair as a filter. Measured at 3.19.0: 5 of 8 probes reported
+        `blocked` -- "a filter refused the payload" -- against a fixture with
+        no filter in it."""
+        def strict_json(method, path, params, headers, body):
+            try:
+                document = json.loads(body)
+            except ValueError:
+                return (400, '{"error":"malformed JSON"}')
+            return (200, "ok: " + str(document.get("host", "")))
+
+        with local_target(strict_json) as base:
+            results = self.gen.run_detection(
+                [make_record(environment="unix", context="shell_double_quoted")],
+                url=base + "/api", methods=["reflected"], max_payloads=8,
+                timeout=15,
+                delivery=rcekit.ChainDelivery(self.gen, {
+                    "base": base, "confirm_step": "p", "steps": [
+                        {"name": "p", "method": "POST", "path": "/api",
+                         "json": '{"host": "FUZZ"}'}]}))
+        self.assertTrue(results)
+        self.assertEqual(self.gen.refused_probes, 0,
+                         f"RCEKit blamed the target for its own body: "
+                         f"{self.gen.refused_statuses}")
+        self.assertNotIn("blocked", {r["verdict"] for r in results})
+
+    # -- the marker in a header ----------------------------------------
+
+    def test_a_header_payload_folds_its_newlines(self):
+        """A header value carrying a raw newline is not a header RCEKit may
+        send: http.client refuses the request, so the `newline` sink-shape
+        rung was lost to `error` on every chain it went through. The
+        single-request path has always folded CR/LF to spaces."""
+        got = self._send({"name": "p", "method": "GET", "path": "/s",
+                          "headers": {"X-Probe": "FUZZ"}},
+                         payload="\necho A B")
+        self.assertIsNotNone(got["probe_header"], "the request did not arrive")
+        self.assertNotIn("\n", got["probe_header"])
+        self.assertNotIn("\r", got["probe_header"])
+        # Leading whitespace in a header value is not part of the value, so
+        # the folded space itself is consumed in transit; what survives is
+        # that the newline became one.
+        self.assertEqual(got["probe_header"].strip(), "echo A B")
+
+    def test_a_newline_header_probe_still_arrives(self):
+        """The verdict half: the request completed, so the probe has a status
+        to be judged on instead of reporting `error`."""
+        with local_target(self._spy) as base:
+            status, _body, _channels, _elapsed = rcekit.ChainDelivery(
+                self.gen, {"base": base, "confirm_step": "p", "steps": [
+                    {"name": "p", "method": "GET", "path": "/s",
+                     "headers": {"X-Probe": "FUZZ"}}]}
+            ).send("\necho A B", 10)
+        self.assertEqual(status, 200)
+
+    # -- the positions that were already right --------------------------
+
+    def test_a_form_value_is_encoded_exactly_once(self):
+        """`urlencode` encodes every value it is handed, so encoding the
+        payload before it would percent-encode the first pass\u2019s percent
+        signs. This is why `form` stays `raw`."""
+        with local_target(self._spy) as base:
+            rcekit.ChainDelivery(
+                self.gen, {"base": base, "confirm_step": "p", "steps": [
+                    {"name": "p", "method": "POST", "path": "/s",
+                     "form": {"q": "FUZZ"}}]}
+            ).send("a b", 10)
+        self.assertEqual(self.seen[-1]["body"], "q=a+b")
+
+    def test_a_raw_body_takes_the_payload_verbatim(self):
+        """The operator chose the format, so nothing second-guesses where the
+        payload lands in it."""
+        got = self._send({"name": "p", "method": "POST", "path": "/s",
+                          "body": "q=FUZZ"})
+        self.assertEqual(got["body"], "q=" + self.PAYLOAD)
+
+    def test_an_upload_filename_escapes_what_a_part_header_cannot_carry(self):
+        """A filename is a part header. A newline there forges a new part
+        rather than corrupting one value, which is an effect no notice
+        afterwards can undo -- and a quote ends the filename early."""
+        encoded = self.gen._encode_for_location('a"b\nc', "multipart_filename")
+        self.assertNotIn("\n", encoded)
+        self.assertNotIn('"', encoded.replace('\\"', ""))
+
+
+class ChainQueryStringSinkTestCase(unittest.TestCase):
+    """The whole path, against a sink reached through a chain\u2019s query string.
+
+    The unit tests above pin where the payload lands. This is the one that
+    would have caught the defect: the verdict an operator reads. A GET
+    endpoint behind a login is the most ordinary shape a chain is pointed at,
+    and it was the one shape that could not work.
+    """
+
+    def test_a_query_string_sink_behind_a_chain_reaches_executed(self):
+        def sink(method, path, params, headers, body):
+            pipe = sh_popen("echo " + params.get("q", "") + " 2>&1")
+            return (200, "out: " + pipe.read())
+
+        gen = RCEKit()
+        with local_target(sink) as base:
+            results = gen.run_detection(
+                [make_record(environment="unix", context="raw")],
+                url=base + "/s?q=FUZZ", methods=["reflected"], max_payloads=6,
+                timeout=15,
+                delivery=rcekit.ChainDelivery(gen, {
+                    "base": base, "confirm_step": "p", "steps": [
+                        {"name": "p", "method": "GET", "path": "/s?q=FUZZ"}]}))
+        self.assertTrue(results)
+        self.assertEqual(rcekit.overall_detection_verdict(results), "executed",
+                         f"verdicts were {[r['verdict'] for r in results]}")
+
+
 class DetectionMethodTestCase(unittest.TestCase):
     """Phase 1 — the ReflectedMath detection method and the method-driven engine.
 

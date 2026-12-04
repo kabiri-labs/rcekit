@@ -593,6 +593,68 @@ formats, or the template schema.
   report that did not exist is still created under the umask, and a `0666` one
   -- which is exactly what the bench harness pre-creates -- is not narrowed.
 
+## [3.19.1] — 2026-12-04
+
+### Fixed
+
+- **A chain never substituted the payload into a step’s path, and never
+  encoded it anywhere.** `_run_chain_steps` resolved `{var}` and then did a
+  raw `.replace(mark, payload)` for every other position, while the
+  single-request path has always put each injection point through
+  `_encode_for_location`. One omission, three defects — and a chain is the
+  delivery a sink behind a login is reached through, so each was a false
+  answer about a target nothing else could reach.
+
+  **The marker in a step’s `path` was not substituted at all.** `subst`
+  resolves `{var}`; nothing resolved the marker. The step went out carrying
+  the literal string `FUZZ`, the sink never saw a payload, and every oracle
+  read `negative` — the false clean this project exists to refuse. A GET
+  endpoint behind a login is the most ordinary shape a chain is pointed at,
+  and it was the one shape that could not work. Measured: a query-string
+  command-injection sink driven through a chain reported `negative` on all 6
+  probes before, and `executed` after. Worse while it lasted, `carried_mark`
+  checks `step["path"]` for the marker, so the code believed the payload had
+  landed there and timed that step as the injected one — `injected_elapsed`
+  was attributed to a step that received no payload.
+
+  Each URL position is now encoded for itself, as `_build_verify_request`
+  already does for a single request: `?` and `&` are structure in a query
+  string and data in a path segment, so one encoder chosen for the whole URL
+  would corrupt whichever position it was not chosen for — and a step may
+  carry the marker in both.
+
+  **A `json` step stopped being JSON.** Raw, a payload carrying a double
+  quote closed the string it was dropped into: `{"host": "FUZZ"}` became
+  `{"host": ""; echo …#"}`. That is the whole `dq` sink-shape rung. The
+  verdict it produced is worse than the lost coverage — the target answered
+  400 to a body RCEKit had malformed, the quote-free control parsed and got
+  through, and `payload_refused` read the pair as a filter. Measured against
+  a fixture with no filter in it: 5 of 8 probes reported `blocked`, "a filter
+  refused the payload … the sink never saw it". Now `json_string`, and the
+  payload survives the escaping byte for byte.
+
+  **A header step could not carry a newline.** A header value with a raw
+  newline is not a request http.client will send, so the `newline`
+  sink-shape rung was lost to `error` on every chain it went through. Now
+  the `header` encoder folds CR/LF to spaces, which is what the
+  single-request path has always done, and the probe arrives with a status to
+  be judged on.
+
+  `form` stays `raw` deliberately: `urlencode` encodes every value it is
+  handed, and encoding beforehand would percent-encode the first pass’s
+  percent signs. A raw `body` stays `raw` too — the operator chose the
+  format. An upload’s filename moves to `multipart_filename`, since a part
+  header is where a newline forges a new part rather than corrupting one
+  value.
+
+  **Why none of it was caught:** no fixture and no documented example ever
+  put the marker anywhere but a `form`, a `body` or a `multipart` part.
+  `chain_profile` uses `form`; the guide’s example uses `multipart`.
+  `ChainPayloadEncodingTestCase` and `ChainQueryStringSinkTestCase` put it
+  in every position a step can carry, and 10 of their 13 tests fail against
+  the old behaviour. The 3 that pass are the guards on the positions that
+  were already right.
+
 ## [3.19.0] — 2026-11-19
 
 ### Added
@@ -4814,7 +4876,8 @@ this file and have not been restated here.
 
 
 [Unreleased]: https://github.com/kabiri-labs/rcekit/compare/v2.36.0...HEAD
-[3.20.0]: https://github.com/kabiri-labs/rcekit/compare/v3.19.0...v3.20.0
+[3.20.0]: https://github.com/kabiri-labs/rcekit/compare/v3.19.1...v3.20.0
+[3.19.1]: https://github.com/kabiri-labs/rcekit/compare/v3.19.0...v3.19.1
 [3.19.0]: https://github.com/kabiri-labs/rcekit/compare/v3.18.2...v3.19.0
 [3.18.2]: https://github.com/kabiri-labs/rcekit/compare/v3.18.1...v3.18.2
 [3.18.1]: https://github.com/kabiri-labs/rcekit/compare/v3.18.0...v3.18.1
