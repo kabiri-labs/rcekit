@@ -950,9 +950,18 @@ Each step is a `method` + `path` (+ optional `headers`) with exactly one body of
 
 | Marker | Meaning |
 |---|---|
-| `FUZZ` | where the payload goes — including inside uploaded file content |
+| `FUZZ` | where the payload goes — a step's `path` (query string or path segment), a `headers` value, or the `body`, `json`, `form` or `multipart` body, including inside uploaded file content |
 | `{var}` | a value captured by an earlier step's `extract` regex |
 | `{token}` | a per-payload unique value, for correlating the trigger back to the delivery |
+
+**Each position is encoded for what it is**, the same way a single request’s
+is: percent-encoding for a query value, path-safe encoding for a path
+segment, JSON string escaping inside a `json` body, CR/LF folded in a header
+value. A `form` value and a raw `body` take the payload verbatim — `form` is
+url-encoded on the way out, and a raw body is yours to shape. Until 3.19.1
+the marker in a `path` was not substituted at all and nothing anywhere was
+encoded, so a chain pointed at a query-string sink reported `negative` on a
+target that was exploitable.
 
 ---
 
