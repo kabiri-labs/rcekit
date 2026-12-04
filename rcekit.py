@@ -9,9 +9,11 @@ import shutil
 import re
 import string
 import struct
+import stat
 import sys
 import time
 import urllib.parse
+import uuid
 import zlib
 from dataclasses import asdict, dataclass, field as dataclass_field, replace as dataclass_replace
 from datetime import datetime, timezone
@@ -55,7 +57,7 @@ def configure_logging() -> None:
 
 # Bump on every change: PATCH for fixes, MINOR for new capabilities, MAJOR for
 # breaking changes to the CLI, output formats, or template schema.
-__version__ = "3.19.1"
+__version__ = "3.20.0"
 
 SAFETY_ORDER = {"safe": 0, "intrusive": 1, "stateful": 2}
 
@@ -10179,8 +10181,55 @@ VERDICT_MEANING = {
 # End of the verdict vocabulary. From here: reporting and the CLI.
 # =========================================================================
 
+def _mode_of(path: str) -> Optional[int]:
+    """The permission bits of ``path``, or ``None`` where there are none to read.
+
+    A file that is not there and a platform with nothing meaningful to say are
+    the same answer to this question: there is no mode to carry."""
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return None
+
+
+def _chmod_quietly(path: str, mode: Optional[int]) -> None:
+    """Set ``path``'s permission bits, where that means anything.
+
+    ``None`` means there is no mode to set and does nothing. A refusal is not a
+    reason to lose the report being written: Windows keeps no bits worth
+    carrying here, and a filesystem that will not take the change has still
+    stored the file."""
+    if mode is None:
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+def _remove_quietly(path: str) -> None:
+    """Delete a file this process created and no longer wants.
+
+    Failure is not interesting: the caller is already on an error path, and a
+    staging file that cannot be unlinked is debris rather than a reason to
+    replace the error being handled with a different one."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def new_run_id() -> str:
+    """An identifier for one detection run, minted once per invocation.
+
+    Random rather than derived from the target, the clock or the arguments: two
+    runs against the same endpoint with the same flags are exactly the pair a
+    caller needs to tell apart, and every deterministic ingredient is equal
+    across them."""
+    return uuid.uuid4().hex
+
+
 def write_detection_json(path: str, results: List[Dict[str, Any]], target: str,
-                         methods: List[str]) -> None:
+                         methods: List[str], run_id: str) -> None:
     """Write a detection run to ``path`` as JSON.
 
     The machine-readable sibling of the ``[detect]`` text report, for callers
@@ -10188,20 +10237,141 @@ def write_detection_json(path: str, results: List[Dict[str, Any]], target: str,
     is the first. Scraping stdout cannot work: a probe payload may contain a
     literal newline (the newline separator is a real one, so line-oriented
     parsing splits a payload in half), and the detection path exits 0 whether it
-    confirmed or came back clean."""
+    confirmed or came back clean.
+
+    ``run_id`` and ``generated_at`` say which invocation wrote this file. Both
+    are here because the absence of both was measurable: a run that refuses to
+    start — an unknown ``--methods`` name, an unreadable request file — exits
+    non-zero *before* this writer is reached, and the report the previous run
+    left stays on disk byte for byte. A caller reusing one output path read a
+    stale file with nothing in it to say so. The exit status already answers
+    whether the run started; these answer whether this file came from it.
+
+    The run id is printed on the ``[detect]`` line that names the path, so the
+    comparison a caller makes is an **equality** rather than a time window.
+    That is the half ``generated_at`` cannot do on its own: a report written to
+    a mounted volume by a container whose clock drifted, or read by a job in
+    another timezone, defeats a window and not an equality. ``generated_at``
+    stays because it is what a human reading the file months later needs, and
+    it is the only field that dates the evidence.
+
+    **Nothing is written on an early failure, and that is the contract rather
+    than a gap.** The two alternatives are both worse: a placeholder report
+    written there would overwrite the evidence the previous run left, and
+    refusing to run when the path already exists would break every caller that
+    reuses one. So the previous report survives, and the run id is what makes
+    it recognisable as the previous one.
+
+    The file is **replaced atomically where the directory allows it**, which
+    answers the other half of "safe to consume". A truncated document is worse
+    than a stale one: a stale report is answered by comparing the run id, while
+    a truncated one fails to parse — and a plain ``open(path, "w")`` truncates
+    the previous report before writing a byte of the new one, so an interrupted
+    write destroyed both.
+
+    "Where the directory allows it" is the qualifier, and it is not hypothetical.
+    An atomic replace has to create a sibling and rename it, and both need write
+    permission on the **directory** — which the benchmark harness deliberately
+    withholds. :func:`tests.bench.runner.run_rcekit` pre-creates the report at
+    mode ``0666`` inside a directory at ``0711``, so a container running under
+    Docker user-namespace remapping can write that one file and create nothing
+    beside it; its own comment says "nobody else can create, replace or unlink
+    entries here". A writer that only ever staged would raise ``PermissionError``
+    there, write no report at all, and every bench case would read
+    ``nothing-tested`` — the exact false clean that harness exists to prevent.
+
+    So the staged replace is attempted and an ``OSError`` from it falls back to
+    writing ``path`` in place. The guarantee is therefore one-directional: where
+    the atomic path is available the previous report survives any failure, and
+    where it is not the writer degrades to **exactly** the behaviour it had
+    before 3.20.0 rather than to something worse. A full disk truncates the
+    previous report on the fallback path, as it always did.
+
+    The document is serialised **before any file is touched**, so a value that
+    cannot be encoded raises with the previous report and the directory both
+    untouched, on either path. The old writer discovered that with the file
+    already truncated.
+
+    A **restrictive mode on an existing report is carried onto its replacement**.
+    The staging file is created under the current umask, so replacing a report an
+    operator had set to ``0600`` would have published it at ``0644`` — a
+    regression the truncating write did not have, because that one kept the inode
+    and with it the mode. The report carries the target URL and every probe's
+    evidence, so this is access to engagement data rather than a tidiness point.
+    The mode is only ever *preserved*: a report that did not exist is created
+    under the umask exactly as before. The fallback path needs none of this,
+    since writing in place keeps the inode.
+
+    And the staging file is **narrowed before a byte of evidence goes into it**,
+    which is the other half of that. Setting the final mode after writing left
+    the whole report on disk at the umask's mode until the change landed, and a
+    local user who opened it inside that window keeps the descriptor afterwards
+    — so preserving the mode would have been worth less than it reads. The file
+    is created empty, narrowed to owner-only, written, and only then set to the
+    mode it is published with. An empty file discloses nothing, so the moment it
+    spends at the umask costs nothing."""
     counts: Dict[str, int] = {}
     for result in results:
         counts[result["verdict"]] = counts.get(result["verdict"], 0) + 1
     payload = {
         "rcekit_version": __version__,
+        "run_id": run_id,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
         "target": target,
         "methods": list(methods),
         "verdict": overall_detection_verdict(results),
         "counts": counts,
         "probes": results,
     }
+    # Serialised first, so an unencodable value raises before either path has
+    # opened anything and the previous report survives a failure that is ours.
+    document = json.dumps(payload, indent=2, sort_keys=True)
+    # The mode of the report being replaced, to carry onto its replacement.
+    keep_mode = _mode_of(path)
+    # Staged beside the target rather than in a temp directory: `os.replace` is
+    # atomic within one filesystem and not across two, and a report collected
+    # off a mounted volume -- which is how the bench harness reads one -- is on
+    # another. The run id is in the name so two runs writing the same path
+    # cannot stage over each other.
+    staging = f"{path}.{run_id}.part"
+    try:
+        with open(staging, "w", encoding="utf-8") as handle:
+            # Narrowed while the file is still EMPTY. `open` creates it under
+            # the umask, so writing first would put the whole report on disk at
+            # 0644 on a default POSIX host and only then narrow it -- a window
+            # in which another local user with access to the directory can open
+            # it and keep the descriptor across the change. Measured against
+            # the ordering this replaced: 443 bytes of report were already
+            # written when the mode was first set.
+            #
+            # An empty file at the umask discloses nothing, and the mode it was
+            # born with is also the answer to what a report that never existed
+            # should end up at -- so it is read here, before being replaced.
+            born_mode = _mode_of(staging)
+            _chmod_quietly(staging, 0o600)
+            handle.write(document)
+        # `keep_mode` wins where there was a report whose mode to preserve.
+        # Otherwise the mode `open` would have given it, so a first report is
+        # created exactly as it was before 3.20.0 rather than quietly
+        # tightened: this closes a window, and changes nothing else.
+        _chmod_quietly(staging, keep_mode if keep_mode is not None else born_mode)
+        os.replace(staging, path)
+        return
+    except OSError:
+        # The directory does not allow creating or renaming entries, which is
+        # the benchmark harness's layout by design -- see the docstring. Fall
+        # through to the in-place write rather than publish nothing.
+        _remove_quietly(staging)
+    except BaseException:
+        # Anything else is ours to clean up and not ours to swallow. The
+        # previous report is still the previous report, which is what staging
+        # the write buys.
+        _remove_quietly(staging)
+        raise
+    # Keeps the inode, so the mode and ownership of an existing report carry
+    # over without being asked to.
     with open(path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.write(document)
 
 
 def oob_channel_warnings(args: Any, dns_up: bool) -> List[str]:
@@ -13780,9 +13950,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 # caller always gets a file to read -- including the
                 # nothing-tested case, which is exactly the one a benchmark must
                 # not mistake for a clean negative.
+                run_id = new_run_id()
                 try:
-                    write_detection_json(args.detect_json, results, verify_url, method_names)
-                    print(f"[detect] results written to {args.detect_json}")
+                    write_detection_json(args.detect_json, results, verify_url,
+                                         method_names, run_id)
+                    # The id is printed beside the path because that is what makes
+                    # it usable: a caller compares what this run announced against
+                    # the `run_id` in the file it reads.
+                    print(f"[detect] results written to {args.detect_json} (run {run_id})")
                 except OSError as exc:
                     warn(f"[!] could not write --detect-json {args.detect_json}: {exc}")
                     return 1

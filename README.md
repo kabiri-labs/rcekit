@@ -4,7 +4,7 @@
 
 **`executed` means the target executed the input. `negative` means the probes reached it.**
 
-**Version 3.19.1** · MIT · Python 3.8+ · zero third-party dependencies
+**Version 3.20.0** · MIT · Python 3.8+ · zero third-party dependencies
 
 RCEKit is an **RCE detection &amp; confirmation toolkit** for authorised penetration
 testing, red teaming and security research. Point it at a target you are allowed
@@ -604,6 +604,22 @@ the run completed and the verdict is its result, so a wrapper that reads only
 `$?` cannot tell an unreachable target from a clean negative. Read the
 collapsed `verdict` that `--detect-json` carries, which exists for exactly
 this.
+
+**And check that the report is this run’s.** A run that refuses to start exits
+non-zero *before* the report is written, so a job reusing one output path
+reads whatever the previous run left — and that file is deliberately not
+overwritten, because a placeholder there would destroy the evidence the
+previous run produced. Every report carries a `run_id`, and RCEKit prints it
+beside the path it wrote:
+
+```
+[detect] results written to findings.json (run 9f1c4e7a2b6d48f3a0c5e81b7d42f6ac)
+```
+
+Compare that against the `run_id` in the file you read. The comparison is an
+equality rather than a timestamp window, which is what makes it survive a
+container clock and a job in another timezone. `generated_at` is there too, as
+a tz-aware UTC stamp that dates the evidence for whoever reads the file later.
 
 A run that was only *partly* blinded gets the same treatment one level down. If
 you asked for a second-order oracle and the observed endpoint never answered, the

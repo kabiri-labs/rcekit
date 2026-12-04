@@ -73,7 +73,7 @@ starting point — this page is for looking things up once you know what you wan
 | `--evade` | How far a REFUSED probe may climb: `none`, `low` (`${IFS}`), `high` (also `ec$@ho`) | `high` |
 | `--probe-depth` | `full` (also the substitution-free and comment-terminated shapes) or `quick` | `full` |
 | `--confirm-depth` | Once a carrier confirms: `first` (stop that carrier) or `every` (map every shape it accepts) | `first` |
-| `--detect-json` | Also write the run to this path as JSON: overall verdict, counts, every probe | None |
+| `--detect-json` | Also write the run to this path as JSON: run identity, overall verdict, counts, every probe | None |
 | `--sink-shape` | Sink shapes the shell probes try: `auto`, or any of `sep`, `raw`, `chain`, `newline`, `dq`, `sq`, `subshell` | `auto` |
 | `--sink-env` | Shell that runs the injected command: `auto`, `unix`, `windows`, `powershell` | `auto` |
 | `--eval-engines` | (`eval`) Engine carriers to add to the bare expression probes: `auto`, or names from `eval_carriers` | `auto` |
@@ -1367,7 +1367,9 @@ not say which OS it runs on.
 
 ```json
 {
-  "rcekit_version": "2.25.0",
+  "rcekit_version": "3.20.0",
+  "run_id": "9f1c4e7a2b6d48f3a0c5e81b7d42f6ac",
+  "generated_at": "2026-12-04T09:41:16.284913+00:00",
   "target": "https://target.example/lookup?host=FUZZ",
   "methods": ["reflected"],
   "verdict": "executed",
@@ -1410,6 +1412,40 @@ probes that timed out under a method whose oracle reads it -- `reflected`,
 that confirm from a second request or from the listener do not pay it: their
 verdict does not rest on this response, and for `write` the delivery itself
 stores what it is sent.
+
+#### Which run wrote this file
+
+`run_id` and `generated_at` answer that, and a caller reusing one output path
+across runs needs them. A run that **refuses to start** — an unknown
+`--methods` name, an unreadable `-r` file, a missing `FUZZ` marker — exits
+non-zero *before* the writer is reached, so the report the previous run left
+stays on disk. Nothing is overwritten there on purpose: a placeholder report
+would destroy the evidence that run produced.
+
+So the contract is two-part, and both halves are needed:
+
+- **Did this run start?** The exit status. Non-zero means RCEKit refused to
+  carry the run out and wrote no report, so whatever is at `PATH` is older.
+- **Did this file come from it?** `run_id`. RCEKit prints it on the line that
+  names the path — `[detect] results written to findings.json (run 9f1c4e7a…)`
+  — so the comparison is an **equality**, not a time window. That matters more
+  than it looks: a report written to a mounted volume by a container whose
+  clock drifted, or read by a job in another timezone, defeats a window and
+  not an equality.
+
+On a retry, treat each attempt as its own run: capture the id the attempt
+announced and compare it against the file you then read. `generated_at` is a
+tz-aware UTC ISO-8601 stamp and is the field that dates the evidence for a
+human reading the file later; it is not the field to branch on.
+
+The file is replaced atomically where the directory allows creating a sibling,
+so a reader never sees half a document. Where it does not -- a directory that
+grants write on the report and not on itself, which is how the benchmark
+harness hands a container its output file -- the write falls back to writing
+the report in place, which is what RCEKit did before 3.20.0. The document is
+serialised before either path opens anything, so a report that cannot be
+encoded never truncates the one already there. A restrictive mode on an
+existing report is carried onto its replacement.
 
 This is the channel [`tests/bench/`](../tests/bench/README.md) reads to check
 verdicts against real vulnerable targets.

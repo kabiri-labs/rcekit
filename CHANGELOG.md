@@ -509,6 +509,104 @@ formats, or the template schema.
 
   No version bump -- this is documentation and tests only.
 
+## [3.20.0] — 2026-12-04
+
+### Added
+
+- **A `--detect-json` report says which invocation wrote it.** The report
+  carried `rcekit_version`, `target`, `methods`, `verdict`, `counts` and
+  `probes` -- six fields, none of them about *this* run. A run that refuses to
+  start exits non-zero **before** the writer is reached, so the report the
+  previous run left stays on disk byte for byte, and a caller reusing one
+  output path across runs read a stale file with nothing in it to say so.
+
+  Measured: a clean run wrote a report; a second invocation to the same path
+  with an unknown `--methods` name exited 1 and left the earlier report
+  byte-identical (same md5). Nothing in the file, and nothing in the schema,
+  distinguished it from a fresh one.
+
+  So two fields. `run_id` is minted once per invocation and **printed on the
+  `[detect]` line that names the path**, which is what makes it usable: the
+  comparison a caller makes is an equality rather than a time window. That is
+  the half a timestamp cannot do alone -- a report written to a mounted volume
+  by a container whose clock drifted, or read by a job in another timezone,
+  defeats a window and not an equality. `generated_at` is a tz-aware UTC
+  ISO-8601 stamp, and it stays because it is the only field that dates the
+  evidence for a human reading the file months later.
+
+  **Nothing is written on an early failure, and that is the contract rather
+  than a gap.** Both alternatives are worse: a placeholder report would
+  overwrite the evidence the previous run left, and refusing to run when the
+  path exists would break every caller that reuses one. The exit status already
+  answers whether the run started; `run_id` answers whether this file came from
+  it. The two together are complete, and `README.md`'s CI guidance now says so
+  in those terms.
+
+  Additive: no field, verdict name or exit code changed, and the bench harness
+  reads `verdict`, `counts` and `probes` exactly as before.
+
+### Fixed
+
+- **An interrupted `--detect-json` write destroyed the previous report as well
+  as the new one.** `open(path, "w")` truncates before a byte is written, so a
+  crash, a full disk or a `TypeError` out of `json.dump` left a half-written
+  document where a readable one had been -- and a truncated report is worse
+  than a stale one, because a stale report is answered by comparing the run id
+  while a truncated one fails to parse at all.
+
+  The document is now staged beside the target and moved into place with
+  `os.replace`. Beside it rather than in a temp directory because `os.replace`
+  is atomic within one filesystem and not across two, and a report collected
+  off a mounted volume -- which is how the bench harness reads one -- is on
+  another. The staging name carries the run id, so two runs writing the same
+  path cannot stage over each other, and the debris is removed on any failure
+  while the previous report is left untouched.
+
+  It is atomic **where the directory allows it**, and that qualifier is not
+  hypothetical. An atomic replace has to create a sibling and rename it, and
+  both need write permission on the *directory* -- which `tests/bench/`
+  deliberately withholds. `run_rcekit` pre-creates the report at mode `0666`
+  inside a directory at `0711`, so a container under Docker user-namespace
+  remapping can write that one file and create nothing beside it; the harness
+  says so itself: "nobody else can create, replace or unlink entries here".
+  A writer that only ever staged raised `PermissionError` there, published no
+  report, and left every bench case reading `nothing-tested` -- the one false
+  clean that harness exists to prevent. So an `OSError` out of the staged
+  write or the rename falls back to writing the report in place: where the
+  atomic path is available the previous report survives any failure, and
+  where it is not the writer degrades to exactly its pre-3.20.0 behaviour
+  rather than to something worse.
+
+  The document is also serialised **before any file is opened**, on either
+  path, so a value that cannot be encoded raises with the previous report and
+  the directory both untouched. The old writer discovered that with the file
+  already truncated.
+
+- **A restrictive mode on an existing report no longer survives only by
+  accident.** The truncating write kept the inode, and with it the mode. An
+  `os.replace` publishes the staging file instead, which was created under the
+  current umask -- so replacing a report an operator had set to `0600` would
+  have produced a `0644` one under umask `022`. The report carries the full
+  target URL and every probe's evidence, so that is access to engagement data
+  rather than a tidiness point. The mode of the report being replaced is now
+  carried onto its replacement. Only ever *preserved*, in both directions: a
+  report that did not exist is still created under the umask, and a `0666` one
+  -- which is exactly what the bench harness pre-creates -- is not narrowed.
+
+  And the staging file is narrowed **before a byte of evidence goes into it**,
+  which is the half that makes the other one worth anything. `open` creates it
+  under the umask, so setting the published mode after writing left the whole
+  report on disk at `0644` until the change landed -- and a local user with
+  access to the directory who opened it inside that window keeps the descriptor
+  across the change. Measured against that ordering: 443 bytes were already
+  written when the mode was first set. The file is now created empty, narrowed
+  to owner-only, written, and only then set to the mode it is published with.
+  An empty file discloses nothing, so the moment it spends at the umask costs
+  nothing, and the mode it was born with is what a first report still ends up
+  at. `ReportStagingModeTestCase` watches the mode changes rather than the
+  file, because the window is an ordering and not a state -- so it runs
+  everywhere, and all 3 of its tests fail against the old ordering.
+
 ## [3.19.1] — 2026-12-04
 
 ### Fixed
@@ -570,6 +668,7 @@ formats, or the template schema.
   in every position a step can carry, and 10 of their 13 tests fail against
   the old behaviour. The 3 that pass are the guards on the positions that
   were already right.
+
 ## [3.19.0] — 2026-11-19
 
 ### Added
@@ -4791,6 +4890,7 @@ this file and have not been restated here.
 
 
 [Unreleased]: https://github.com/kabiri-labs/rcekit/compare/v2.36.0...HEAD
+[3.20.0]: https://github.com/kabiri-labs/rcekit/compare/v3.19.1...v3.20.0
 [3.19.1]: https://github.com/kabiri-labs/rcekit/compare/v3.19.0...v3.19.1
 [3.19.0]: https://github.com/kabiri-labs/rcekit/compare/v3.18.2...v3.19.0
 [3.18.2]: https://github.com/kabiri-labs/rcekit/compare/v3.18.1...v3.18.2
