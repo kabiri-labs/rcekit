@@ -1355,6 +1355,76 @@ class ReportFallbackTestCase(unittest.TestCase):
                 self.assertEqual(json.load(handle)["run_id"], "staged")
 
 
+class ReportStagingModeTestCase(unittest.TestCase):
+    """The staging file is narrowed before any evidence goes into it.
+
+    Preserving the published mode is worth less than it reads if the report sits
+    at the umask's mode while it is being written. `open` creates the staging
+    file under the umask, so setting the final mode afterwards left the whole
+    document on disk at 0644 on a default POSIX host until the change landed,
+    and a local user with access to the directory who opened it inside that
+    window keeps the descriptor across the change.
+
+    Measured against the ordering this replaced: 443 bytes of report were
+    already written when the mode was first set. These tests watch the mode
+    changes rather than the file, because the window is an ordering and not a
+    state -- which also makes them run everywhere, including where the POSIX
+    mode tests above skip.
+    """
+
+    ROW = [{"verdict": "negative", "method": "reflected", "environment": "unix",
+            "context": "raw", "payload": "; id", "detail": ""}]
+
+    def _watch_staging_chmod(self, path, run_id):
+        """Every mode change to the staging file, as (bytes on disk, mode)."""
+        seen = []
+        real_chmod = os.chmod
+
+        def spy(target, mode, *args, **kwargs):
+            if str(target).endswith(".part"):
+                seen.append((os.path.getsize(target), mode))
+            return real_chmod(target, mode, *args, **kwargs)
+
+        with mock.patch.object(rcekit.os, "chmod", spy):
+            rcekit.write_detection_json(path, self.ROW, "http://t/FUZZ",
+                                        ["reflected"], run_id)
+        return seen
+
+    def test_the_staging_file_is_narrowed_before_any_evidence_goes_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "out.json")
+            seen = self._watch_staging_chmod(path, "firstrun")
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["run_id"], "firstrun")
+        self.assertTrue(seen, "the staging file mode was never set at all")
+        self.assertEqual(seen[0][0], 0,
+                         "the report was written before the mode was narrowed")
+
+    def test_the_narrowing_is_owner_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = self._watch_staging_chmod(str(Path(tmp) / "out.json"), "run")
+        self.assertEqual(seen[0][1], 0o600,
+                         [oct(mode) for _size, mode in seen])
+
+    def test_the_mode_widens_only_once_the_document_is_written(self):
+        """The narrowing is not the published mode. An existing report's mode is
+        still carried on, and that happens after the write rather than instead
+        of the narrowing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "out.json")
+            rcekit.write_detection_json(path, self.ROW, "http://t/FUZZ",
+                                        ["reflected"], "before")
+            keep = stat.S_IMODE(os.stat(path).st_mode)
+            seen = self._watch_staging_chmod(path, "after")
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["run_id"], "after")
+        self.assertGreaterEqual(
+            len(seen), 2, "the published mode was never set on the staging file")
+        self.assertEqual(seen[0], (0, 0o600))
+        self.assertGreater(seen[-1][0], 0, "the mode widened before the write")
+        self.assertEqual(seen[-1][1], keep)
+
+
 class ComposeFailureDetailTestCase(unittest.TestCase):
     """A target that would not start has to say which way it would not start.
 

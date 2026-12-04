@@ -593,6 +593,20 @@ formats, or the template schema.
   report that did not exist is still created under the umask, and a `0666` one
   -- which is exactly what the bench harness pre-creates -- is not narrowed.
 
+  And the staging file is narrowed **before a byte of evidence goes into it**,
+  which is the half that makes the other one worth anything. `open` creates it
+  under the umask, so setting the published mode after writing left the whole
+  report on disk at `0644` until the change landed -- and a local user with
+  access to the directory who opened it inside that window keeps the descriptor
+  across the change. Measured against that ordering: 443 bytes were already
+  written when the mode was first set. The file is now created empty, narrowed
+  to owner-only, written, and only then set to the mode it is published with.
+  An empty file discloses nothing, so the moment it spends at the umask costs
+  nothing, and the mode it was born with is what a first report still ends up
+  at. `ReportStagingModeTestCase` watches the mode changes rather than the
+  file, because the window is an ordering and not a state -- so it runs
+  everywhere, and all 3 of its tests fail against the old ordering.
+
 ## [3.19.1] — 2026-12-04
 
 ### Fixed

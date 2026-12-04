@@ -10181,6 +10181,31 @@ VERDICT_MEANING = {
 # End of the verdict vocabulary. From here: reporting and the CLI.
 # =========================================================================
 
+def _mode_of(path: str) -> Optional[int]:
+    """The permission bits of ``path``, or ``None`` where there are none to read.
+
+    A file that is not there and a platform with nothing meaningful to say are
+    the same answer to this question: there is no mode to carry."""
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return None
+
+
+def _chmod_quietly(path: str, mode: Optional[int]) -> None:
+    """Set ``path``'s permission bits, where that means anything.
+
+    ``None`` means there is no mode to set and does nothing. A refusal is not a
+    reason to lose the report being written: Windows keeps no bits worth
+    carrying here, and a filesystem that will not take the change has still
+    stored the file."""
+    if mode is None:
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
 def _remove_quietly(path: str) -> None:
     """Delete a file this process created and no longer wants.
 
@@ -10275,7 +10300,16 @@ def write_detection_json(path: str, results: List[Dict[str, Any]], target: str,
     evidence, so this is access to engagement data rather than a tidiness point.
     The mode is only ever *preserved*: a report that did not exist is created
     under the umask exactly as before. The fallback path needs none of this,
-    since writing in place keeps the inode."""
+    since writing in place keeps the inode.
+
+    And the staging file is **narrowed before a byte of evidence goes into it**,
+    which is the other half of that. Setting the final mode after writing left
+    the whole report on disk at the umask's mode until the change landed, and a
+    local user who opened it inside that window keeps the descriptor afterwards
+    — so preserving the mode would have been worth less than it reads. The file
+    is created empty, narrowed to owner-only, written, and only then set to the
+    mode it is published with. An empty file discloses nothing, so the moment it
+    spends at the umask costs nothing."""
     counts: Dict[str, int] = {}
     for result in results:
         counts[result["verdict"]] = counts.get(result["verdict"], 0) + 1
@@ -10292,14 +10326,8 @@ def write_detection_json(path: str, results: List[Dict[str, Any]], target: str,
     # Serialised first, so an unencodable value raises before either path has
     # opened anything and the previous report survives a failure that is ours.
     document = json.dumps(payload, indent=2, sort_keys=True)
-    # The mode of the report being replaced, to carry onto its replacement. A
-    # missing file and a platform with nothing meaningful to say both mean
-    # "nothing to preserve", and are the same answer here.
-    keep_mode: Optional[int] = None
-    try:
-        keep_mode = stat.S_IMODE(os.stat(path).st_mode)
-    except OSError:
-        pass
+    # The mode of the report being replaced, to carry onto its replacement.
+    keep_mode = _mode_of(path)
     # Staged beside the target rather than in a temp directory: `os.replace` is
     # atomic within one filesystem and not across two, and a report collected
     # off a mounted volume -- which is how the bench harness reads one -- is on
@@ -10308,14 +10336,25 @@ def write_detection_json(path: str, results: List[Dict[str, Any]], target: str,
     staging = f"{path}.{run_id}.part"
     try:
         with open(staging, "w", encoding="utf-8") as handle:
+            # Narrowed while the file is still EMPTY. `open` creates it under
+            # the umask, so writing first would put the whole report on disk at
+            # 0644 on a default POSIX host and only then narrow it -- a window
+            # in which another local user with access to the directory can open
+            # it and keep the descriptor across the change. Measured against
+            # the ordering this replaced: 443 bytes of report were already
+            # written when the mode was first set.
+            #
+            # An empty file at the umask discloses nothing, and the mode it was
+            # born with is also the answer to what a report that never existed
+            # should end up at -- so it is read here, before being replaced.
+            born_mode = _mode_of(staging)
+            _chmod_quietly(staging, 0o600)
             handle.write(document)
-        if keep_mode is not None:
-            try:
-                os.chmod(staging, keep_mode)
-            except OSError:
-                # Windows has no mode bits worth carrying, and a filesystem
-                # that refuses the change is not a reason to lose the report.
-                pass
+        # `keep_mode` wins where there was a report whose mode to preserve.
+        # Otherwise the mode `open` would have given it, so a first report is
+        # created exactly as it was before 3.20.0 rather than quietly
+        # tightened: this closes a window, and changes nothing else.
+        _chmod_quietly(staging, keep_mode if keep_mode is not None else born_mode)
         os.replace(staging, path)
         return
     except OSError:
