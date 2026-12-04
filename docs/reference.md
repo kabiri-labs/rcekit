@@ -1438,7 +1438,14 @@ announced and compare it against the file you then read. `generated_at` is a
 tz-aware UTC ISO-8601 stamp and is the field that dates the evidence for a
 human reading the file later; it is not the field to branch on.
 
-The file is replaced atomically, so a reader never sees half a document.
+The file is replaced atomically where the directory allows creating a sibling,
+so a reader never sees half a document. Where it does not -- a directory that
+grants write on the report and not on itself, which is how the benchmark
+harness hands a container its output file -- the write falls back to writing
+the report in place, which is what RCEKit did before 3.20.0. The document is
+serialised before either path opens anything, so a report that cannot be
+encoded never truncates the one already there. A restrictive mode on an
+existing report is carried onto its replacement.
 
 This is the channel [`tests/bench/`](../tests/bench/README.md) reads to check
 verdicts against real vulnerable targets.

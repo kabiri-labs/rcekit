@@ -562,6 +562,37 @@ formats, or the template schema.
   path cannot stage over each other, and the debris is removed on any failure
   while the previous report is left untouched.
 
+  It is atomic **where the directory allows it**, and that qualifier is not
+  hypothetical. An atomic replace has to create a sibling and rename it, and
+  both need write permission on the *directory* -- which `tests/bench/`
+  deliberately withholds. `run_rcekit` pre-creates the report at mode `0666`
+  inside a directory at `0711`, so a container under Docker user-namespace
+  remapping can write that one file and create nothing beside it; the harness
+  says so itself: "nobody else can create, replace or unlink entries here".
+  A writer that only ever staged raised `PermissionError` there, published no
+  report, and left every bench case reading `nothing-tested` -- the one false
+  clean that harness exists to prevent. So an `OSError` out of the staged
+  write or the rename falls back to writing the report in place: where the
+  atomic path is available the previous report survives any failure, and
+  where it is not the writer degrades to exactly its pre-3.20.0 behaviour
+  rather than to something worse.
+
+  The document is also serialised **before any file is opened**, on either
+  path, so a value that cannot be encoded raises with the previous report and
+  the directory both untouched. The old writer discovered that with the file
+  already truncated.
+
+- **A restrictive mode on an existing report no longer survives only by
+  accident.** The truncating write kept the inode, and with it the mode. An
+  `os.replace` publishes the staging file instead, which was created under the
+  current umask -- so replacing a report an operator had set to `0600` would
+  have produced a `0644` one under umask `022`. The report carries the full
+  target URL and every probe's evidence, so that is access to engagement data
+  rather than a tidiness point. The mode of the report being replaced is now
+  carried onto its replacement. Only ever *preserved*, in both directions: a
+  report that did not exist is still created under the umask, and a `0666` one
+  -- which is exactly what the bench harness pre-creates -- is not narrowed.
+
 ## [3.19.0] — 2026-11-19
 
 ### Added

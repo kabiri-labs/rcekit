@@ -17,11 +17,13 @@ import datetime
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from types import SimpleNamespace
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -1177,6 +1179,180 @@ class ReportIdentityCLITestCase(unittest.TestCase):
         # against the id in the file and finds it is not its own.
         self.assertEqual(written["run_id"], "theearlierrun")
         self.assertEqual(written["verdict"], "executed")
+
+
+# A directory whose mode this process is actually subject to. Root bypasses
+# the check, and Windows keeps no mode bits worth setting, so neither can
+# host the classes below.
+MODE_BITS_BIND = (os.name != "nt"
+                  and getattr(os, "geteuid", lambda: 0)() != 0)
+
+
+@unittest.skipUnless(MODE_BITS_BIND,
+                     "needs a POSIX host and a non-root user for mode bits to bind")
+class ReportDirectoryPermissionTestCase(unittest.TestCase):
+    """A report has to be published where only the report itself is writable.
+
+    An atomic replace creates a sibling and renames it, and both need write
+    permission on the **directory**. :func:`runner.run_rcekit` deliberately
+    withholds it: the report is pre-created at mode `0666` inside a directory at
+    `0711`, so a container under Docker user-namespace remapping can write that
+    one file and create nothing beside it -- "nobody else can create, replace or
+    unlink entries here", as the harness puts it. A writer that only ever staged
+    raised `PermissionError` there, published nothing, and every bench case read
+    `nothing-tested`, which is the one false clean that harness exists to
+    prevent.
+
+    The harness case turns on the container being a different UID, which a test
+    cannot arrange. A directory this process itself cannot create in is the
+    faithful stand-in, and it exercises the same branch.
+    """
+
+    ROW = [{"verdict": "negative", "method": "reflected", "environment": "unix",
+            "context": "raw", "payload": "; id", "detail": ""}]
+
+    def _write(self, path, run_id):
+        rcekit.write_detection_json(path, self.ROW, "http://t/FUZZ", ["reflected"],
+                                    run_id)
+
+    def test_a_directory_that_forbids_creating_a_sibling_still_publishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "results.json")
+            self._write(path, "thefirstrun")
+            os.chmod(tmp, 0o500)          # read and traverse, create nothing
+            try:
+                self._write(path, "thesecondrun")
+                with open(path, encoding="utf-8") as handle:
+                    written = json.load(handle)
+                left = sorted(os.listdir(tmp))
+            finally:
+                os.chmod(tmp, 0o700)      # so the directory can be cleaned up
+        self.assertEqual(written["run_id"], "thesecondrun",
+                         "the report was not published on the fallback path")
+        self.assertEqual(left, ["results.json"],
+                         "the fallback left staging debris behind")
+
+    def test_the_report_is_still_valid_json_on_that_path(self):
+        """The fallback writes in place, so a half-written document here would
+        be the failure mode the staged write exists to prevent. Serialising
+        before anything is opened is what keeps the two independent."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "results.json")
+            self._write(path, "first")
+            os.chmod(tmp, 0o500)
+            try:
+                with self.assertRaises(TypeError):
+                    rcekit.write_detection_json(
+                        path, [{"verdict": "negative", "detail": object()}],
+                        "http://t/FUZZ", ["reflected"], "second")
+                with open(path, encoding="utf-8") as handle:
+                    written = json.load(handle)
+            finally:
+                os.chmod(tmp, 0o700)
+        self.assertEqual(written["run_id"], "first",
+                         "an unencodable value truncated the previous report")
+
+
+@unittest.skipUnless(MODE_BITS_BIND,
+                     "needs a POSIX host and a non-root user for mode bits to bind")
+class ReportModePreservedTestCase(unittest.TestCase):
+    """A restrictive mode on an existing report survives its replacement.
+
+    The staging file is created under the current umask, so replacing a report an
+    operator had set to `0600` published it at `0644`. The truncating write this
+    replaced did not have that regression, because it kept the inode and with it
+    the mode. The report carries the target URL and every probe's evidence, so
+    this is access to engagement data rather than a tidiness point.
+    """
+
+    ROW = [{"verdict": "negative", "method": "reflected", "environment": "unix",
+            "context": "raw", "payload": "; id", "detail": ""}]
+
+    def _write(self, path, run_id):
+        rcekit.write_detection_json(path, self.ROW, "http://t/FUZZ", ["reflected"],
+                                    run_id)
+
+    def _mode(self, path):
+        return stat.S_IMODE(os.stat(path).st_mode)
+
+    def test_an_existing_restrictive_mode_survives_the_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "results.json")
+            self._write(path, "first")
+            os.chmod(path, 0o600)
+            self._write(path, "second")
+            mode = self._mode(path)
+            with open(path, encoding="utf-8") as handle:
+                written = json.load(handle)
+        self.assertEqual(mode, 0o600, "the replacement was published under the umask")
+        self.assertEqual(written["run_id"], "second", "the report was not replaced")
+
+    def test_a_mode_wider_than_the_umask_survives_too(self):
+        """Preserved, not tightened. The harness pre-creates its report at `0666`
+        precisely so a container can write it, and a writer that silently
+        narrowed that would break the case it was meant to keep working."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "results.json")
+            self._write(path, "first")
+            os.chmod(path, 0o666)
+            self._write(path, "second")
+            mode = self._mode(path)
+        self.assertEqual(mode, 0o666)
+
+    def test_a_report_that_did_not_exist_gets_no_mode_it_never_had(self):
+        """Only ever *preserved*. A first report is created under the umask
+        exactly as before, which is why this compares against a plain open in
+        the same directory rather than against a literal."""
+        with tempfile.TemporaryDirectory() as tmp:
+            reference = str(Path(tmp) / "reference.json")
+            with open(reference, "w", encoding="utf-8") as handle:
+                handle.write("{}")
+            path = str(Path(tmp) / "results.json")
+            self._write(path, "first")
+            self.assertEqual(self._mode(path), self._mode(reference))
+
+
+class ReportFallbackTestCase(unittest.TestCase):
+    """The fallback branch itself, on every platform.
+
+    `ReportDirectoryPermissionTestCase` reproduces the harness case faithfully and
+    so can only run where mode bits bind. This one refuses the rename directly, to
+    keep the branch covered on a host where that one skips -- and because the two
+    halves of an atomic replace can fail independently: a directory may allow
+    creating a sibling and still refuse to rename over the target.
+    """
+
+    ROW = [{"verdict": "negative", "method": "reflected", "environment": "unix",
+            "context": "raw", "payload": "; id", "detail": ""}]
+
+    def test_a_refused_rename_still_publishes_the_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "results.json")
+            rcekit.write_detection_json(path, self.ROW, "http://t/FUZZ",
+                                        ["reflected"], "thefirstrun")
+            with mock.patch.object(rcekit.os, "replace",
+                                   side_effect=OSError("no directory write")):
+                rcekit.write_detection_json(path, self.ROW, "http://t/FUZZ",
+                                            ["reflected"], "thesecondrun")
+            with open(path, encoding="utf-8") as handle:
+                written = json.load(handle)
+            left = sorted(os.listdir(tmp))
+        self.assertEqual(written["run_id"], "thesecondrun")
+        self.assertEqual(left, ["results.json"],
+                         "the fallback left staging debris behind")
+
+    def test_the_fallback_is_not_taken_when_the_rename_works(self):
+        """Guards the guard: a passing fallback test means nothing if the staged
+        path stopped being the one normally taken."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "results.json")
+            with mock.patch.object(rcekit.os, "replace",
+                                   wraps=rcekit.os.replace) as replace:
+                rcekit.write_detection_json(path, self.ROW, "http://t/FUZZ",
+                                            ["reflected"], "staged")
+            self.assertEqual(replace.call_count, 1)
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["run_id"], "staged")
 
 
 class ComposeFailureDetailTestCase(unittest.TestCase):

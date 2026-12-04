@@ -9,6 +9,7 @@ import shutil
 import re
 import string
 import struct
+import stat
 import sys
 import time
 import urllib.parse
@@ -10121,6 +10122,18 @@ VERDICT_MEANING = {
 # End of the verdict vocabulary. From here: reporting and the CLI.
 # =========================================================================
 
+def _remove_quietly(path: str) -> None:
+    """Delete a file this process created and no longer wants.
+
+    Failure is not interesting: the caller is already on an error path, and a
+    staging file that cannot be unlinked is debris rather than a reason to
+    replace the error being handled with a different one."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 def new_run_id() -> str:
     """An identifier for one detection run, minted once per invocation.
 
@@ -10165,12 +10178,45 @@ def write_detection_json(path: str, results: List[Dict[str, Any]], target: str,
     reuses one. So the previous report survives, and the run id is what makes
     it recognisable as the previous one.
 
-    The file is **replaced atomically**, which answers the other half of "safe
-    to consume". A truncated document is worse than a stale one: a stale report
-    is answered by comparing the run id, while a truncated one fails to parse
-    — and the plain ``open(path, "w")`` this used to do truncated the previous
-    report before writing a byte of the new one, so an interrupted write
-    destroyed both."""
+    The file is **replaced atomically where the directory allows it**, which
+    answers the other half of "safe to consume". A truncated document is worse
+    than a stale one: a stale report is answered by comparing the run id, while
+    a truncated one fails to parse — and a plain ``open(path, "w")`` truncates
+    the previous report before writing a byte of the new one, so an interrupted
+    write destroyed both.
+
+    "Where the directory allows it" is the qualifier, and it is not hypothetical.
+    An atomic replace has to create a sibling and rename it, and both need write
+    permission on the **directory** — which the benchmark harness deliberately
+    withholds. :func:`tests.bench.runner.run_rcekit` pre-creates the report at
+    mode ``0666`` inside a directory at ``0711``, so a container running under
+    Docker user-namespace remapping can write that one file and create nothing
+    beside it; its own comment says "nobody else can create, replace or unlink
+    entries here". A writer that only ever staged would raise ``PermissionError``
+    there, write no report at all, and every bench case would read
+    ``nothing-tested`` — the exact false clean that harness exists to prevent.
+
+    So the staged replace is attempted and an ``OSError`` from it falls back to
+    writing ``path`` in place. The guarantee is therefore one-directional: where
+    the atomic path is available the previous report survives any failure, and
+    where it is not the writer degrades to **exactly** the behaviour it had
+    before 3.20.0 rather than to something worse. A full disk truncates the
+    previous report on the fallback path, as it always did.
+
+    The document is serialised **before any file is touched**, so a value that
+    cannot be encoded raises with the previous report and the directory both
+    untouched, on either path. The old writer discovered that with the file
+    already truncated.
+
+    A **restrictive mode on an existing report is carried onto its replacement**.
+    The staging file is created under the current umask, so replacing a report an
+    operator had set to ``0600`` would have published it at ``0644`` — a
+    regression the truncating write did not have, because that one kept the inode
+    and with it the mode. The report carries the target URL and every probe's
+    evidence, so this is access to engagement data rather than a tidiness point.
+    The mode is only ever *preserved*: a report that did not exist is created
+    under the umask exactly as before. The fallback path needs none of this,
+    since writing in place keeps the inode."""
     counts: Dict[str, int] = {}
     for result in results:
         counts[result["verdict"]] = counts.get(result["verdict"], 0) + 1
@@ -10184,6 +10230,17 @@ def write_detection_json(path: str, results: List[Dict[str, Any]], target: str,
         "counts": counts,
         "probes": results,
     }
+    # Serialised first, so an unencodable value raises before either path has
+    # opened anything and the previous report survives a failure that is ours.
+    document = json.dumps(payload, indent=2, sort_keys=True)
+    # The mode of the report being replaced, to carry onto its replacement. A
+    # missing file and a platform with nothing meaningful to say both mean
+    # "nothing to preserve", and are the same answer here.
+    keep_mode: Optional[int] = None
+    try:
+        keep_mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        pass
     # Staged beside the target rather than in a temp directory: `os.replace` is
     # atomic within one filesystem and not across two, and a report collected
     # off a mounted volume -- which is how the bench harness reads one -- is on
@@ -10192,16 +10249,31 @@ def write_detection_json(path: str, results: List[Dict[str, Any]], target: str,
     staging = f"{path}.{run_id}.part"
     try:
         with open(staging, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write(document)
+        if keep_mode is not None:
+            try:
+                os.chmod(staging, keep_mode)
+            except OSError:
+                # Windows has no mode bits worth carrying, and a filesystem
+                # that refuses the change is not a reason to lose the report.
+                pass
         os.replace(staging, path)
+        return
+    except OSError:
+        # The directory does not allow creating or renaming entries, which is
+        # the benchmark harness's layout by design -- see the docstring. Fall
+        # through to the in-place write rather than publish nothing.
+        _remove_quietly(staging)
     except BaseException:
-        # Whatever went wrong, the previous report is still the previous report
-        # -- that is what staging the write buys. Only the debris is ours.
-        try:
-            os.unlink(staging)
-        except OSError:
-            pass
+        # Anything else is ours to clean up and not ours to swallow. The
+        # previous report is still the previous report, which is what staging
+        # the write buys.
+        _remove_quietly(staging)
         raise
+    # Keeps the inode, so the mode and ownership of an existing report carry
+    # over without being asked to.
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(document)
 
 
 def oob_channel_warnings(args: Any, dns_up: bool) -> List[str]:
