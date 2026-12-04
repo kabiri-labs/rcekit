@@ -55,7 +55,7 @@ def configure_logging() -> None:
 
 # Bump on every change: PATCH for fixes, MINOR for new capabilities, MAJOR for
 # breaking changes to the CLI, output formats, or template schema.
-__version__ = "3.19.0"
+__version__ = "3.19.1"
 
 SAFETY_ORDER = {"safe": 0, "intrusive": 1, "stateful": 2}
 
@@ -4497,6 +4497,21 @@ class RCEKit:
         steps = chain["steps"]
         confirm_key = chain.get("confirm_step")
 
+        def place(text: str, location: Any) -> str:
+            """One substitution, encoded for where the payload lands.
+
+            Every marker in this function used to be a raw
+            ``.replace(mark, payload)``, while the single-request path put
+            each injection point through
+            :meth:`_encode_for_location` (see
+            :meth:`_build_verify_request`). Three defects came out of that
+            one omission, and the chain is the delivery a sink behind a
+            login is reached through -- so each was a false answer about a
+            target nobody could reach any other way.
+            """
+            return subst(text, ctx).replace(
+                mark, self._encode_for_location(payload, location))
+
         def subst(text: str, ctx: Dict[str, str]) -> str:
             for key, val in ctx.items():
                 text = text.replace("{" + key + "}", val)
@@ -4518,9 +4533,35 @@ class RCEKit:
         injected_elapsed = 0.0
         failed_steps: List[str] = []
         for index, step in enumerate(steps):
-            path = subst(step["path"], ctx)
+            # The marker was not substituted here AT ALL until 3.19.1:
+            # `subst` resolves `{var}` and nothing resolved `mark`, so a step
+            # with the marker in its path sent the literal string `FUZZ` and
+            # the sink never saw a payload. Every oracle then read `negative`
+            # about a target that was exploitable -- the false clean this
+            # project exists to refuse, in the one delivery that reaches a
+            # sink behind a login. Nothing caught it because no test and no
+            # documented example puts the marker in a chain path: the
+            # fixtures use `form`, the guide example uses `multipart`.
+            #
+            # Each URL position is encoded for itself, exactly as
+            # `_build_verify_request` does for a single request. `?` and `&`
+            # are structure in a query string and data in a path segment, so
+            # one encoder chosen for the whole URL would corrupt whichever
+            # position it was not chosen for -- and a step may carry the
+            # marker in both.
+            raw_path, question, raw_query = subst(step["path"], ctx).partition("?")
+            path = raw_path.replace(
+                mark, self._encode_for_location(payload, "url_path"))
+            if question:
+                path += question + raw_query.replace(
+                    mark, self._encode_for_location(payload, "query_value"))
             url = path if path.startswith("http") else base + path
-            headers = {k: subst(v, ctx).replace(mark, payload)
+            # A header value carrying a raw newline is not a header RCEKit may
+            # send: http.client refuses the request outright, so the
+            # `newline` sink-shape rung was lost to `error` on every chain it
+            # was sent through. The `header` encoder folds CR/LF to spaces,
+            # which is what the single-request path has always done.
+            headers = {k: place(v, "header")
                        for k, v in (step.get("headers") or {}).items()}
             data = None
             carried_mark = any(
@@ -4538,12 +4579,16 @@ class RCEKit:
                     parts.append(
                         f"--{boundary}\r\nContent-Disposition: form-data; "
                         f"name=\"{field_name}\"\r\n\r\n"
-                        f"{subst(str(field_value), ctx).replace(mark, payload)}\r\n")
+                        f"{place(str(field_value), 'raw')}\r\n")
                 file_part = multipart.get("file")
                 body = "".join(parts).encode()
                 if file_part:
-                    content = subst(str(file_part.get("content", "")), ctx).replace(mark, payload)
-                    filename = subst(str(file_part.get("filename", "file")), ctx).replace(mark, payload)
+                    # The content is a file body and takes the payload verbatim;
+                    # the filename is a part header, where a newline forges a new
+                    # part rather than corrupting one value.
+                    content = place(str(file_part.get("content", "")), "raw")
+                    filename = place(str(file_part.get("filename", "file")),
+                                     "multipart_filename")
                     body += (f"--{boundary}\r\nContent-Disposition: form-data; "
                              f"name=\"{file_part['field']}\"; "
                              f"filename=\"{filename}\"\r\n"
@@ -4552,15 +4597,29 @@ class RCEKit:
                 data = body
                 headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
             elif "json" in step:
-                data = subst(step["json"], ctx).replace(mark, payload).encode()
+                # `json_string` escapes the payload for the string literal it is
+                # dropped into. Raw, a payload carrying a double quote -- the
+                # whole `dq` sink-shape rung -- closed that string and the body
+                # stopped being JSON: measured, `{"host": "FUZZ"}` became
+                # `{"host": ""; echo ...#"}`, the target answered 400 where the
+                # quote-free control parsed and got through, and
+                # `payload_refused` read the pair as a filter. Five of eight
+                # probes reported `blocked` -- "a filter refused the payload" --
+                # against a fixture with no filter in it at all.
+                data = place(step["json"], "json_string").encode()
                 headers.setdefault("Content-Type", "application/json")
             elif "form" in step:
-                form = {k: subst(str(v), ctx).replace(mark, payload)
+                # `raw`, not `form_value`: `urlencode` below encodes every value
+                # it is handed, and encoding here as well would percent-encode
+                # the percent signs of the first pass.
+                form = {k: place(str(v), "raw")
                         for k, v in step["form"].items()}
                 data = urllib.parse.urlencode(form).encode()
                 headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
             elif "body" in step:
-                data = subst(step["body"], ctx).replace(mark, payload).encode()
+                # A raw body is the operator's own bytes: they chose the format,
+                # so nothing here second-guesses where the payload lands in it.
+                data = place(step["body"], "raw").encode()
             request = urllib.request.Request(
                 url, data=data, headers=headers,
                 method=step.get("method", "GET" if data is None else "POST"))
